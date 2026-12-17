@@ -14,6 +14,7 @@ private struct InvitePreviewSheetItem: Identifiable {
 }
 
 struct ChatRoomView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     let conversationId: Int64
@@ -21,7 +22,14 @@ struct ChatRoomView: View {
     @Bindable var settings: AppSettings
     @Bindable var chatStore: ChatStoreViewModel
 
-    @State private var draftText: String = ""
+    private var draft: ChatDraft {
+        get { chatStore.drafts[conversationId] ?? ChatDraft() }
+        nonmutating set { chatStore.setDraft(conversationId, newValue) }
+    }
+    private var draftText: String {
+        get { draft.text }
+        nonmutating set { draft.text = newValue }
+    }
     @State private var isSearchBarVisible: Bool = false
     @State private var inChatSearchQuery: String = ""
     @State private var showEmojiSheet: Bool = false
@@ -35,7 +43,17 @@ struct ChatRoomView: View {
     @State private var selectedVideoItem: PhotosPickerItem?
 
     @State private var fullScreenImage: FullScreenImageItem?
-    @State private var isSendingText: Bool = false
+    private var replyID: Int64? {
+        get { draft.replyToId }
+        nonmutating set { draft.replyToId = newValue }
+    }
+    @State private var follow = true
+
+    private var reply: MessageDto? { allMessages.first { $0.id == replyID } }
+    private var unread: Int { chatStore.unreadCountByConversation[conversationId] ?? 0 }
+    private var pending: [PendingMessage] {
+        isSearchBarVisible ? [] : chatStore.pending.filter { $0.room == conversationId }
+    }
     @State private var roomErrorMessage: String?
     @State private var isSelectingMessages: Bool = false
     @State private var selectedMessageIds: Set<Int64> = []
@@ -64,7 +82,7 @@ struct ChatRoomView: View {
     }
 
     private var isUploadingAttachment: Bool {
-        chatStore.uploadingConversationIds.contains(conversationId)
+        chatStore.uploads[conversationId] != nil
     }
 
     private var pendingJoinBadgeCount: Int {
@@ -130,10 +148,21 @@ struct ChatRoomView: View {
                 } else if conversation.isUnfriendedPrivate {
                     unfriendedBottomBar
                 } else {
+                    if replyID != nil {
+                        HStack {
+                            Text("Trả lời \(reply?.quote ?? "tin gốc chưa tải")").font(.subheadline).lineLimit(1)
+                            Spacer()
+                            Button { replyID = nil } label: {
+                                Image(systemName: "xmark").frame(width: 44, height: 44)
+                            }
+                            .accessibilityLabel("Hủy trả lời")
+                        }
+                        .padding(.horizontal, 12)
+                        .transition(reduceMotion ? .identity : .opacity.combined(with: .offset(y: 6)))
+                    }
                     ChatComposerBar(
-                        draftText: $draftText,
+                        draftText: Binding(get: { draftText }, set: { draftText = $0 }),
                         isUploadingAttachment: isUploadingAttachment,
-                        isSendingText: isSendingText,
                         onPickPhoto: { showPhotoPicker = true },
                         onPickVideo: { showVideoPicker = true },
                         onPickFile: { showFileImporter = true },
@@ -145,6 +174,8 @@ struct ChatRoomView: View {
                 }
             }
             .background(.bar)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: replyID)
+            .sensoryFeedback(.impact(weight: .light), trigger: replyID) { _, new in new != nil }
         }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
@@ -310,10 +341,16 @@ struct ChatRoomView: View {
         .fullScreenCover(item: $fullScreenImage) { item in
             FullScreenImageViewer(imageURL: item.url)
         }
-        .task(id: conversationId) {
-            await chatStore.enterChatRoom(conversationId: conversationId)
+        .task(id: scenePhase) {
+            if scenePhase == .active {
+                await chatStore.enterChatRoom(conversationId: conversationId)
+            } else {
+                chatStore.flushComposers()
+                chatStore.leaveChatRoom(conversationId: conversationId)
+            }
         }
         .onDisappear {
+            chatStore.flushComposers()
             chatStore.leaveChatRoom(conversationId: conversationId)
         }
     }
@@ -434,6 +471,7 @@ struct ChatRoomView: View {
 
     private var messagesScrollArea: some View {
         let displayed = visibleMessages
+        let bottomID = "end-\(allMessages.last?.id ?? 0)-\(pending.last?.id ?? "")"
         return ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 0) {
@@ -467,7 +505,7 @@ struct ChatRoomView: View {
 
                     if chatStore.loadingMessagesConversationIds.contains(conversationId) && allMessages.isEmpty {
                         skeletonMessagesPlaceholder
-                    } else if displayed.isEmpty {
+                    } else if displayed.isEmpty && pending.isEmpty {
                         ContentUnavailableView(
                             isSearchBarVisible && !inChatSearchQuery.isEmpty
                                 ? "Không khớp tin nhắn nào"
@@ -494,6 +532,12 @@ struct ChatRoomView: View {
                                 message: msg,
                                 isOutgoing: isOutgoing,
                                 settings: settings,
+                                quote: msg.replyToId.map { id in
+                                    allMessages.first { $0.id == id }?.quote ?? "Tin gốc hiện không có trong lịch sử đã tải"
+                                },
+                                seen: msg.id <= (chatStore.seenThrough[conversationId] ?? 0),
+                                onReply: conversation.isUnfriendedPrivate ? nil : { replyID = msg.id },
+                                onReact: { emoji in Task { await chatStore.react(msg, emoji: emoji) } },
                                 showSenderHeader: !prevSameSender,
                                 isLastInSenderGroup: !nextSameSender,
                                 isSelectionMode: isSelectingMessages,
@@ -527,25 +571,56 @@ struct ChatRoomView: View {
                         }
                     }
 
-                    Color.clear
-                        .frame(height: 4)
-                        .id("CHAT_BOTTOM_ANCHOR")
+                    ForEach(pending) { item in
+                        VStack(alignment: .trailing, spacing: 4) {
+                            Text(item.request.content)
+                                .padding(10)
+                                .foregroundStyle(.white)
+                                .background(Color.chatBLNPrimary, in: RoundedRectangle(cornerRadius: 14))
+                            if let error = item.error {
+                                Text(error).font(.caption).foregroundStyle(.red)
+                                HStack {
+                                    Button("Gửi lại") { Task { await chatStore.sendPending(item) } }
+                                        .disabled(chatStore.loadingMessagesConversationIds.contains(conversationId))
+                                    Button("Bỏ") { chatStore.dismissPending(item) }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.large)
+                            } else {
+                                Text("Đang gửi…").font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .padding(.top, 6)
+                    }
+                    Color.clear.frame(height: 4)
+                        .onScrollVisibilityChange(threshold: 0.9) { visible in
+                            guard !isSearchBarVisible, scenePhase == .active else { return }
+                            follow = visible
+                            if visible, let last = allMessages.last { chatStore.markRead(last) }
+                        }
+                        .id(bottomID)
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
             }
             .scrollDismissesKeyboard(.interactively)
-            .onChange(of: allMessages.last?.id) { _, _ in
-                if reduceMotion {
-                    proxy.scrollTo("CHAT_BOTTOM_ANCHOR", anchor: .bottom)
-                } else {
-                    withAnimation(.easeOut(duration: 0.2)) {
-                        proxy.scrollTo("CHAT_BOTTOM_ANCHOR", anchor: .bottom)
-                    }
+            .onChange(of: bottomID, initial: true) { _, _ in
+                if follow && !isSearchBarVisible && scenePhase == .active {
+                    proxy.scrollTo(bottomID, anchor: .bottom)
                 }
             }
-            .onAppear {
-                proxy.scrollTo("CHAT_BOTTOM_ANCHOR", anchor: .bottom)
+            .overlay(alignment: .bottom) {
+                if !isSearchBarVisible && !follow && unread > 0 {
+                    Button("↓ \(unread) tin mới") {
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                            proxy.scrollTo(bottomID, anchor: .bottom)
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .padding(.bottom, 8)
+                }
             }
         }
     }
@@ -576,12 +651,12 @@ struct ChatRoomView: View {
 
     private var canDeletePendingForEveryone: Bool {
         guard !pendingDeleteMessageIds.isEmpty else { return false }
-        if !conversation.isGroup || conversation.isCurrentUserGroupAdmin {
+        if conversation.isGroup && conversation.isCurrentUserGroupAdmin {
             return true
         }
         let idSet = Set(pendingDeleteMessageIds)
         let selected = allMessages.filter { idSet.contains($0.id) }
-        return !selected.isEmpty && selected.allSatisfy {
+        return selected.count == idSet.count && selected.allSatisfy {
             $0.sender.username.lowercased() == chatStore.currentUsername.lowercased()
         }
     }
@@ -713,20 +788,13 @@ struct ChatRoomView: View {
 
     private func sendCurrentDraft() async {
         let outgoing = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !outgoing.isEmpty else { return }
+        guard !outgoing.isEmpty, !isUploadingAttachment else { return }
 
-        isSendingText = true
+        let parent = replyID
         roomErrorMessage = nil
-        let backup = draftText
-        draftText = ""
-
-        do {
-            try await chatStore.sendTextMessage(conversationId: conversationId, text: outgoing)
-        } catch {
-            draftText = backup
-            roomErrorMessage = error.localizedDescription
-        }
-        isSendingText = false
+        draft = ChatDraft()
+        follow = true
+        await chatStore.sendTextMessage(conversationId: conversationId, text: outgoing, replyToId: parent)
     }
 
     private func handlePickedMediaItem(
@@ -735,6 +803,8 @@ struct ChatRoomView: View {
         fallbackExtension: String
     ) async {
         roomErrorMessage = nil
+        guard let uploadID = chatStore.beginUpload(conversationId) else { return }
+        defer { chatStore.cancelUpload(conversationId, id: uploadID) }
         do {
             guard let data = try await item.loadTransferable(type: Data.self), !data.isEmpty else {
                 roomErrorMessage = "Không thể đọc dữ liệu phương tiện đã chọn."
@@ -762,15 +832,12 @@ struct ChatRoomView: View {
 
             let timestamp = Int(Date().timeIntervalSince1970)
             let fileName = "media_\(timestamp).\(ext)"
-            let caption = draftText
-            draftText = ""
 
             try await chatStore.uploadAndSendAttachment(
-                conversationId: conversationId,
+                conversationId: conversationId, uploadID: uploadID,
                 data: uploadData,
                 fileName: fileName,
-                mimeType: mimeType,
-                caption: caption
+                mimeType: mimeType
             )
         } catch {
             roomErrorMessage = error.localizedDescription
@@ -779,6 +846,8 @@ struct ChatRoomView: View {
 
     private func handlePickedDocument(_ result: Result<[URL], any Error>) async {
         roomErrorMessage = nil
+        guard let uploadID = chatStore.beginUpload(conversationId) else { return }
+        defer { chatStore.cancelUpload(conversationId, id: uploadID) }
         do {
             let urls = try result.get()
             guard let fileURL = urls.first else { return }
@@ -799,15 +868,12 @@ struct ChatRoomView: View {
             let fileName = fileURL.lastPathComponent.isEmpty ? "attachment.bin" : fileURL.lastPathComponent
             let utType = UTType(filenameExtension: fileURL.pathExtension)
             let mimeType = utType?.preferredMIMEType ?? "application/octet-stream"
-            let caption = draftText
-            draftText = ""
 
             try await chatStore.uploadAndSendAttachment(
-                conversationId: conversationId,
+                conversationId: conversationId, uploadID: uploadID,
                 data: data,
                 fileName: fileName,
-                mimeType: mimeType,
-                caption: caption
+                mimeType: mimeType
             )
         } catch {
             roomErrorMessage = error.localizedDescription
@@ -818,7 +884,6 @@ struct ChatRoomView: View {
 private struct ChatComposerBar: View {
     @Binding var draftText: String
     let isUploadingAttachment: Bool
-    let isSendingText: Bool
     let onPickPhoto: () -> Void
     let onPickVideo: () -> Void
     let onPickFile: () -> Void
@@ -828,7 +893,8 @@ private struct ChatComposerBar: View {
     @FocusState private var isFocused: Bool
 
     private var canSend: Bool {
-        !isSendingText && !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !isUploadingAttachment &&
+            !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var body: some View {
@@ -921,7 +987,7 @@ private struct FullScreenImageViewer: View {
             ZStack {
                 Color.black.ignoresSafeArea()
 
-                AsyncImage(url: imageURL) { phase in
+                ChatImage(url: imageURL) { phase in
                     switch phase {
                     case .success(let image):
                         image

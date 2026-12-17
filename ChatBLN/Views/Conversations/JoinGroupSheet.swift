@@ -111,12 +111,14 @@ struct JoinGroupSheet: View {
                                 HStack(spacing: 8) {
                                     visibilityBadge(preview.resolvedVisibility)
 
-                                    Label("\(preview.memberCount) thành viên", systemImage: "person.2")
-                                        .font(.caption.weight(.medium).monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                        .padding(.horizontal, 9)
-                                        .padding(.vertical, 4)
-                                        .background(Color(.tertiarySystemFill), in: Capsule())
+                                    if let count = preview.memberCount {
+                                        Label("\(count) thành viên", systemImage: "person.2")
+                                            .font(.caption.weight(.medium).monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                            .padding(.horizontal, 9)
+                                            .padding(.vertical, 4)
+                                            .background(Color(.tertiarySystemFill), in: Capsule())
+                                    }
                                 }
 
                                 Text("Mã mời: \(preview.inviteCode)")

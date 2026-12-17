@@ -23,7 +23,7 @@ final class AvatarImageCache {
         cache.object(forKey: url as NSURL)
     }
 
-    func loadImage(from url: URL) async -> UIImage? {
+    func loadImage(from url: URL, settings: AppSettings) async -> UIImage? {
         if let existing = cache.object(forKey: url as NSURL) {
             return existing
         }
@@ -35,7 +35,7 @@ final class AvatarImageCache {
         let session = self.session
         let task = Task<UIImage?, Never> {
             do {
-                let (data, response) = try await session.data(from: url)
+                let (data, response) = try await session.data(for: settings.assetRequest(url))
                 if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                     return nil
                 }
@@ -58,6 +58,7 @@ final class AvatarImageCache {
 }
 
 struct AvatarView: View {
+    @Environment(AppSettings.self) private var settings
     let name: String
     let avatarURL: URL?
     var size: CGFloat = 44
@@ -99,7 +100,7 @@ struct AvatarView: View {
                 loadedImage = instant
                 return
             }
-            loadedImage = await AvatarImageCache.shared.loadImage(from: url)
+            loadedImage = await AvatarImageCache.shared.loadImage(from: url, settings: settings)
         }
     }
 

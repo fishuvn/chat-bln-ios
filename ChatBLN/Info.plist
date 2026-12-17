@@ -24,9 +24,11 @@
 	<true/>
 	<key>NSAppTransportSecurity</key>
 	<dict>
-		<key>NSAllowsArbitraryLoads</key>
+		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Chat BLN kết nối tới máy chủ trò chuyện mà bạn chọn trên mạng nội bộ.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Chat BLN cần quyền truy cập Thư viện Ảnh để bạn chọn ảnh đại diện và gửi hình ảnh, video trong cuộc trò chuyện.</string>
 	<key>UIApplicationSceneManifest</key>

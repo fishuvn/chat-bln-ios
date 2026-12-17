@@ -4,12 +4,20 @@ struct ServerConfigSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable var settings: AppSettings
     let apiClient: APIClient
-    var onSaved: (() -> Void)?
+    var onServerChange: (() -> Void)?
 
     @State private var urlInput: String = ""
     @State private var isTestingConnection: Bool = false
     @State private var healthResultMessage: String?
     @State private var healthResultSuccess: Bool = false
+
+    private var server: String? {
+        let normalized = AppSettings.normalizeBaseURL(urlInput)
+        guard let url = URL(string: normalized), url.host?.isEmpty == false,
+              url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
+              !normalized.dropFirst((url.scheme?.count ?? 0) + 3).contains("://") else { return nil }
+        return normalized
+    }
 
     var body: some View {
         NavigationStack {
@@ -40,6 +48,12 @@ struct ServerConfigSheet: View {
                     Text("Mặc định kết nối HTTPS qua https://chat-bln.fishu.io.vn. Khi chạy nội bộ có thể chọn Simulator (127.0.0.1:8088) hoặc nhập IP LAN (http://192.168.1.10:8088).")
                 }
 
+                if server == nil {
+                    Text("Địa chỉ máy chủ không hợp lệ.").foregroundStyle(.red)
+                } else if onServerChange != nil && server != settings.normalizedBaseURL {
+                    Text("Đổi máy chủ cần đăng nhập lại. Bản nháp vẫn được giữ cho máy chủ cũ.")
+                }
+
                 Section("Kiểm tra trạng thái máy chủ") {
                     Button {
                         Task {
@@ -55,7 +69,7 @@ struct ServerConfigSheet: View {
                         }
                         .frame(minHeight: 36)
                     }
-                    .disabled(isTestingConnection)
+                    .disabled(isTestingConnection || server == nil)
 
                     if let healthResultMessage {
                         Label(
@@ -85,13 +99,23 @@ struct ServerConfigSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Lưu") {
-                        settings.updateBaseURL(urlInput)
-                        onSaved?()
+                        guard let server else { return }
+                        if server != settings.normalizedBaseURL {
+                            guard KeychainService.deleteToken() else {
+                                healthResultSuccess = false
+                                healthResultMessage = "Không thể đóng phiên cũ. Vui lòng thử lại."
+                                return
+                            }
+                            onServerChange?()
+                            settings.updateBaseURL(server)
+                        }
                         dismiss()
                     }
+                    .disabled(server == nil)
                     .fontWeight(.semibold)
                 }
             }
+            .onChange(of: urlInput) { _, _ in healthResultMessage = nil }
             .onAppear {
                 urlInput = settings.baseURLString
             }
@@ -109,21 +133,19 @@ struct ServerConfigSheet: View {
     }
 
     private func testConnection() async {
+        guard let server else { return }
         isTestingConnection = true
         healthResultMessage = nil
-        let previousURL = settings.baseURLString
-        settings.updateBaseURL(urlInput)
-        urlInput = settings.baseURLString
-
+        defer { isTestingConnection = false }
         do {
-            let health = try await apiClient.checkHealth()
+            let health = try await apiClient.checkHealth(at: server)
+            guard server == AppSettings.normalizeBaseURL(urlInput) else { return }
             healthResultSuccess = true
             healthResultMessage = "Kết nối thành công: \(health.status) — \(health.message ?? "Máy chủ sẵn sàng")"
         } catch {
-            settings.updateBaseURL(previousURL)
+            guard server == AppSettings.normalizeBaseURL(urlInput) else { return }
             healthResultSuccess = false
             healthResultMessage = error.localizedDescription
         }
-        isTestingConnection = false
     }
 }

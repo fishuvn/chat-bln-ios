@@ -1,9 +1,17 @@
 import SwiftUI
 import UIKit
+import QuickLook
 
 struct ConversationInfoSheet: View {
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.openURL) private var openURL
+    @State private var previewURL: URL?
+
+    private func preview(_ url: URL) {
+        Task {
+            do { previewURL = try await settings.downloadAttachment(url) }
+            catch { deleteError = "Không thể tải tệp. Vui lòng thử lại." }
+        }
+    }
 
     let conversation: ConversationItemResponse
     let messages: [MessageDto]
@@ -121,6 +129,10 @@ struct ConversationInfoSheet: View {
                 dangerZoneSection
             }
             .listStyle(.insetGrouped)
+            .quickLookPreview($previewURL)
+            .onChange(of: previewURL) { old, _ in
+                if let old { try? FileManager.default.removeItem(at: old) }
+            }
             .alert(
                 "Hủy kết bạn?",
                 isPresented: $showUnfriendConfirm
@@ -551,11 +563,11 @@ struct ConversationInfoSheet: View {
                     ForEach(sharedMediaMessages) { item in
                         if let url = settings.resolveAssetURL(item.attachmentUrl) {
                             Button {
-                                openURL(url)
+                                preview(url)
                             } label: {
                                 ZStack {
                                     if item.normalizedAttachmentKind == "IMAGE" {
-                                        AsyncImage(url: url) { phase in
+                                        ChatImage(url: url) { phase in
                                             switch phase {
                                             case .success(let image):
                                                 image
@@ -599,7 +611,7 @@ struct ConversationInfoSheet: View {
                 ForEach(sharedFileMessages) { fileMsg in
                     if let url = settings.resolveAssetURL(fileMsg.attachmentUrl) {
                         Button {
-                            openURL(url)
+                            preview(url)
                         } label: {
                             HStack(spacing: 12) {
                                 Image(systemName: "doc.text")
@@ -644,14 +656,14 @@ struct ConversationInfoSheet: View {
             }
             return "Bạn có chắc muốn rời khỏi nhóm \"\(liveConversation.displayName)\"?"
         }
-        return "Xóa cuộc trò chuyện và toàn bộ lịch sử tin nhắn với \"\(liveConversation.displayName)\"?"
+        return "Chỉ xóa ở phía bạn. Xóa lịch sử với \"\(liveConversation.displayName)\"?"
     }
 
     private var dangerActionButtonTitle: String {
         if liveConversation.isGroup {
             return liveConversation.isCurrentUserGroupAdmin ? "Giải tán nhóm" : "Rời khỏi nhóm"
         }
-        return "Xóa lịch sử trò chuyện"
+        return "Xóa ở phía tôi"
     }
 
     private var dangerZoneSection: some View {

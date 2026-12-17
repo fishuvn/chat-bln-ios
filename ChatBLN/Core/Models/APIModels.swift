@@ -135,6 +135,8 @@ struct CancelFriendRequestResponse: Codable, Hashable, Sendable {
 }
 
 struct FriendshipEventDto: Codable, Hashable, Sendable {
+    var reactions: [String: String]? = nil
+    var messageId: Int64? = nil
     let type: String?
     let actorUserId: Int64?
     let targetUserId: Int64?
@@ -195,7 +197,7 @@ struct GroupInvitePreviewResponse: Codable, Hashable, Sendable {
     let name: String
     let groupVisibility: String
     let inviteCode: String
-    let memberCount: Int
+    let memberCount: Int?
     var alreadyMember: Bool
     var joinStatus: String
 
@@ -294,10 +296,7 @@ struct ForgotPasswordRequestPayload: Codable, Hashable, Sendable {
 }
 
 struct ForgotPasswordOtpResponse: Codable, Hashable, Sendable {
-    let email: String?
-    let username: String?
-    let fullName: String?
-    let otp: String?
+    let message: String?
 }
 
 struct VerifyPasswordOtpRequest: Codable, Hashable, Sendable {
@@ -392,6 +391,7 @@ struct ConversationItemResponse: Codable, Identifiable, Hashable, Sendable {
     var lastMessageSenderName: String?
     var lastMessageSenderUsername: String?
     var lastMessageTime: String?
+    var unreadCount: Int? = nil
     var groupVisibility: String? = nil
     var inviteCode: String? = nil
     var pendingJoinRequestCount: Int? = nil
@@ -491,6 +491,11 @@ struct MessageDto: Codable, Identifiable, Hashable, Sendable {
     let attachmentName: String?
     let attachmentSize: String?
     let createdAt: String?
+    var clientMessageId: String? = nil
+    var replyToId: Int64? = nil
+    var reactions: [String: String]? = nil
+
+    var quote: String { "\(sender.displayName) · \(content.prefix(140))" }
 
     var normalizedAttachmentKind: String {
         (attachmentType ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
@@ -514,6 +519,41 @@ struct MessageHistoryResponse: Codable, Hashable, Sendable {
     let size: Int
     let hasMore: Bool
     let oldestMessageId: Int64?
+    var seenThroughId: Int64? = nil
+
+    func withRealtime(_ current: [MessageDto], initialIDs: Set<Int64>) -> [MessageDto] {
+        var seen = Set(messages.map(\.id))
+        let arrivals = current.filter { !initialIDs.contains($0.id) && seen.insert($0.id).inserted }
+        return (messages + arrivals).sorted { $0.id < $1.id }
+    }
+}
+
+struct ChatDraft: Codable, Equatable, Sendable {
+    var text = ""
+    var replyToId: Int64?
+}
+
+struct PendingMessage: Codable, Identifiable, Sendable {
+    let room: Int64
+    let request: SendMessageRequest
+    var error: String? = nil
+    var id: String { request.clientMessageId }
+
+    enum CodingKeys: String, CodingKey { case room, request }
+}
+
+struct ComposerCache: Codable, Sendable {
+    var drafts: [Int64: ChatDraft] = [:]
+    var pending: [PendingMessage] = []
+
+    func restored() throws -> ComposerCache {
+        guard drafts.allSatisfy({ $0.key > 0 && ($0.value.replyToId ?? 1) > 0 }),
+              pending.allSatisfy({ $0.room > 0 && !$0.request.content.isEmpty && UUID(uuidString: $0.id) != nil }),
+              Set(pending.map(\.id)).count == pending.count else { throw CocoaError(.fileReadCorruptFile) }
+        var result = self
+        for index in result.pending.indices { result.pending[index].error = "Chưa xác nhận gửi" }
+        return result
+    }
 }
 
 struct SendMessageRequest: Codable, Hashable, Sendable {
@@ -522,19 +562,25 @@ struct SendMessageRequest: Codable, Hashable, Sendable {
     let attachmentType: String?
     let attachmentName: String?
     let attachmentSize: String?
+    let replyToId: Int64?
+    let clientMessageId: String
 
     init(
         content: String,
         attachmentUrl: String? = nil,
         attachmentType: String? = nil,
         attachmentName: String? = nil,
-        attachmentSize: String? = nil
+        attachmentSize: String? = nil,
+        replyToId: Int64? = nil,
+        clientMessageId: String = UUID().uuidString
     ) {
         self.content = content
         self.attachmentUrl = attachmentUrl
         self.attachmentType = attachmentType
         self.attachmentName = attachmentName
         self.attachmentSize = attachmentSize
+        self.replyToId = replyToId
+        self.clientMessageId = clientMessageId
     }
 }
 
@@ -601,4 +647,68 @@ struct PresenceEvent: Codable, Hashable, Sendable {
     let isOnline: Bool?
     let presenceStatus: String?
     let lastSeen: String?
+}
+
+struct StompFrame: Sendable {
+    let command: String
+    let headers: [String: String]
+    let body: String
+
+    static func topics(for username: String) -> [String] {
+        ["/topic/presence", "/topic/users/\(username)", "/topic/users/\(username)/deletions",
+         "/topic/friendships/\(username)"]
+    }
+
+    func serialize() -> String {
+        var lines: [String] = [command]
+        for (key, value) in headers.sorted(by: { $0.key < $1.key }) {
+            lines.append("\(key):\(value)")
+        }
+        let headerSection = lines.joined(separator: "\n")
+        return "\(headerSection)\n\n\(body)\u{0000}"
+    }
+
+    static func parseFrames(from rawChunk: String) -> (frames: [StompFrame], remainder: String) {
+        let normalized = rawChunk.replacingOccurrences(of: "\r\n", with: "\n")
+        let parts = normalized.components(separatedBy: "\u{0000}")
+        guard parts.count > 1 else {
+            let trimmed = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                return ([], "")
+            }
+            return ([], normalized)
+        }
+
+        var parsed: [StompFrame] = []
+        for index in 0..<(parts.count - 1) {
+            let rawFrame = parts[index].trimmingCharacters(in: CharacterSet(charactersIn: "\n"))
+            if rawFrame.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                continue
+            }
+
+            let sections = rawFrame.components(separatedBy: "\n\n")
+            let headerLines = (sections.first ?? "").components(separatedBy: "\n")
+            guard let command = headerLines.first?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !command.isEmpty else {
+                continue
+            }
+
+            var headers: [String: String] = [:]
+            for line in headerLines.dropFirst() {
+                guard let colonIndex = line.firstIndex(of: ":") else { continue }
+                let key = String(line[..<colonIndex])
+                let val = String(line[line.index(after: colonIndex)...])
+                if headers[key] == nil {
+                    headers[key] = val
+                }
+            }
+
+            let body = sections.dropFirst().joined(separator: "\n\n")
+            parsed.append(StompFrame(command: command, headers: headers, body: body))
+        }
+
+        let trailing = parts.last ?? ""
+        let cleanRemainder = trailing.trimmingCharacters(in: CharacterSet(charactersIn: "\n")).isEmpty ? "" : trailing
+        return (parsed, cleanRemainder)
+    }
 }

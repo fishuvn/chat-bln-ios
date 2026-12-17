@@ -1,4 +1,5 @@
 import AVKit
+import QuickLook
 import SwiftUI
 import UIKit
 
@@ -6,6 +7,10 @@ struct MessageBubbleView: View {
     let message: MessageDto
     let isOutgoing: Bool
     let settings: AppSettings
+    var quote: String? = nil
+    var seen = false
+    var onReply: (() -> Void)? = nil
+    var onReact: ((String) -> Void)? = nil
     var showSenderHeader: Bool = true
     var isLastInSenderGroup: Bool = true
     var isSelectionMode: Bool = false
@@ -18,6 +23,17 @@ struct MessageBubbleView: View {
 
     @Environment(\.openURL) private var openURL
     @State private var videoPlayer: AVPlayer?
+    @State private var videoFile: URL?
+    @State private var previewURL: URL?
+    @State private var downloadFailed = false
+
+    private func preview(_ url: URL) {
+        if kind == "LINK" { openURL(url); return }
+        Task {
+            do { previewURL = try await settings.downloadAttachment(url) }
+            catch { downloadFailed = true }
+        }
+    }
 
     private var attachmentURL: URL? {
         settings.resolveAssetURL(message.attachmentUrl)
@@ -120,6 +136,12 @@ struct MessageBubbleView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 8) {
+                        if let quote {
+                            Label(quote, systemImage: "arrowshape.turn.up.left")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(isOutgoing ? Color.white : Color.secondary)
+                                .lineLimit(2)
+                        }
                         if kind == "IMAGE", let imageURL = attachmentURL {
                             imageAttachmentView(url: imageURL)
                         } else if kind == "VIDEO", let videoURL = attachmentURL {
@@ -159,7 +181,21 @@ struct MessageBubbleView: View {
                                 .strokeBorder(Color(.separator).opacity(0.35), lineWidth: 0.5)
                         }
                     }
+                    .simultaneousGesture(DragGesture(minimumDistance: 24).onEnded { value in
+                        if value.translation.width > 56 && abs(value.translation.height) < 32 { onReply?() }
+                    })
                     .contextMenu {
+                        if let onReply {
+                            Button("Trả lời", systemImage: "arrowshape.turn.up.left", action: onReply)
+                        }
+                        if let onReact {
+                            Menu("Thả cảm xúc", systemImage: "face.smiling") {
+                                ForEach(["👍", "❤️", "😄", "🔥"], id: \.self) { emoji in
+                                    let mine = message.reactions?[String(settings.cachedUser?.id ?? -1)] == emoji
+                                    Button(mine ? "Bỏ \(emoji)" : emoji) { onReact(emoji) }
+                                }
+                            }
+                        }
                         Button {
                             UIPasteboard.general.string = message.content
                         } label: {
@@ -174,7 +210,7 @@ struct MessageBubbleView: View {
                             }
                         } else if let attachmentURL {
                             Button {
-                                openURL(attachmentURL)
+                                preview(attachmentURL)
                             } label: {
                                 Label("Mở liên kết tệp", systemImage: "safari")
                             }
@@ -198,10 +234,16 @@ struct MessageBubbleView: View {
                         }
                     }
 
-                    if isLastInSenderGroup {
+                    if let reactions = message.reactions, !reactions.isEmpty {
+                        let groups = Dictionary(grouping: reactions.values, by: { $0 })
+                        Text(groups.keys.sorted().map { "\($0) \(groups[$0]?.count ?? 0)" }.joined(separator: "  "))
+                            .font(.footnote)
+                            .padding(.horizontal, 6)
+                    }
+                    if isLastInSenderGroup || isOutgoing {
                         let timeString = ChatDateFormatter.formatMessageTime(message.createdAt)
                         if !timeString.isEmpty {
-                            Text(timeString)
+                            Text(timeString + (isOutgoing ? (seen ? " · Đã xem" : " · Đã gửi") : ""))
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(.secondary)
                                 .padding(.horizontal, 4)
@@ -215,6 +257,11 @@ struct MessageBubbleView: View {
             }
             .allowsHitTesting(!isSelectionMode)
         }
+        .quickLookPreview($previewURL)
+        .onChange(of: previewURL) { old, _ in
+            if let old { try? FileManager.default.removeItem(at: old) }
+        }
+        .alert("Không thể tải tệp. Vui lòng thử lại.", isPresented: $downloadFailed) {}
         .padding(.vertical, isSelectionMode ? 2 : 0)
         .padding(.horizontal, isSelectionMode ? 4 : 0)
         .background(
@@ -278,12 +325,12 @@ struct MessageBubbleView: View {
         Button {
             onTapImage?(url)
         } label: {
-            AsyncImage(url: url) { phase in
+            ChatImage(url: url) { phase in
                 switch phase {
                 case .success(let image):
                     image
                         .resizable()
-                        .scaledToFill()
+                        .scaledToFit()
                         .frame(maxWidth: 240, maxHeight: 260)
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 case .empty:
@@ -314,20 +361,28 @@ struct MessageBubbleView: View {
         VideoPlayer(player: videoPlayer)
             .frame(width: 240, height: 170)
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .onAppear {
-                if videoPlayer == nil {
-                    videoPlayer = AVPlayer(url: url)
+            .task(id: url) {
+                do {
+                    let file = try await settings.downloadAttachment(url)
+                    if Task.isCancelled { try? FileManager.default.removeItem(at: file); return }
+                    videoFile = file
+                    videoPlayer = AVPlayer(url: file)
+                } catch {
+                    if !Task.isCancelled { downloadFailed = true }
                 }
             }
             .onDisappear {
                 videoPlayer?.pause()
+                videoPlayer = nil
+                if let videoFile { try? FileManager.default.removeItem(at: videoFile) }
+                videoFile = nil
             }
             .accessibilityLabel("Trình phát video đính kèm")
     }
 
     private func fileAttachmentCard(url: URL) -> some View {
         Button {
-            openURL(url)
+            preview(url)
         } label: {
             HStack(spacing: 10) {
                 ZStack {
@@ -410,5 +465,23 @@ struct MessageBubbleView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Mở liên kết \(link.label) trên \(link.host)")
+    }
+}
+
+struct ChatImage<Content: View>: View {
+    @Environment(AppSettings.self) private var settings
+    let url: URL
+    @ViewBuilder let content: (AsyncImagePhase) -> Content
+    @State private var phase = AsyncImagePhase.empty
+
+    var body: some View {
+        content(phase).task(id: url) {
+            phase = .empty
+            if let image = await AvatarImageCache.shared.loadImage(from: url, settings: settings) {
+                phase = .success(Image(uiImage: image))
+            } else if !Task.isCancelled {
+                phase = .failure(URLError(.cannotDecodeContentData))
+            }
+        }
     }
 }

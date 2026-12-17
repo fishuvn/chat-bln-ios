@@ -9,65 +9,6 @@ enum StompRealtimeEvent: Sendable {
     case presence(PresenceEvent)
 }
 
-struct StompFrame: Sendable {
-    let command: String
-    let headers: [String: String]
-    let body: String
-
-    func serialize() -> String {
-        var lines: [String] = [command]
-        for (key, value) in headers.sorted(by: { $0.key < $1.key }) {
-            lines.append("\(key):\(value)")
-        }
-        let headerSection = lines.joined(separator: "\n")
-        return "\(headerSection)\n\n\(body)\u{0000}"
-    }
-
-    static func parseFrames(from rawChunk: String) -> (frames: [StompFrame], remainder: String) {
-        let normalized = rawChunk.replacingOccurrences(of: "\r\n", with: "\n")
-        let parts = normalized.components(separatedBy: "\u{0000}")
-        guard parts.count > 1 else {
-            let trimmed = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty {
-                return ([], "")
-            }
-            return ([], normalized)
-        }
-
-        var parsed: [StompFrame] = []
-        for index in 0..<(parts.count - 1) {
-            let rawFrame = parts[index].trimmingCharacters(in: CharacterSet(charactersIn: "\n"))
-            if rawFrame.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                continue
-            }
-
-            let sections = rawFrame.components(separatedBy: "\n\n")
-            let headerLines = (sections.first ?? "").components(separatedBy: "\n")
-            guard let command = headerLines.first?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !command.isEmpty else {
-                continue
-            }
-
-            var headers: [String: String] = [:]
-            for line in headerLines.dropFirst() {
-                guard let colonIndex = line.firstIndex(of: ":") else { continue }
-                let key = String(line[..<colonIndex])
-                let val = String(line[line.index(after: colonIndex)...])
-                if headers[key] == nil {
-                    headers[key] = val
-                }
-            }
-
-            let body = sections.dropFirst().joined(separator: "\n\n")
-            parsed.append(StompFrame(command: command, headers: headers, body: body))
-        }
-
-        let trailing = parts.last ?? ""
-        let cleanRemainder = trailing.trimmingCharacters(in: CharacterSet(charactersIn: "\n")).isEmpty ? "" : trailing
-        return (parsed, cleanRemainder)
-    }
-}
-
 @MainActor
 final class StompWebSocketClient {
     private let settings: AppSettings
@@ -293,7 +234,7 @@ final class StompWebSocketClient {
                     onFriendshipReceived?(ev)
                     eventContinuation?.yield(.friendship(ev))
                 }
-            } else if destination.hasPrefix("/topic/users/") || destination.hasPrefix("/topic/conversations/") {
+            } else if destination.hasPrefix("/topic/users/") {
                 if let dto = try? decoder.decode(MessageDto.self, from: bodyData) {
                     onMessageReceived?(dto)
                     eventContinuation?.yield(.message(dto))

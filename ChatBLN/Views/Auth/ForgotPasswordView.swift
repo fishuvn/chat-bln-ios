@@ -28,7 +28,6 @@ struct ForgotPasswordView: View {
     @State private var currentStep: Step = .email
     @State private var email: String = ""
     @State private var otpCode: String = ""
-    @State private var serverIssuedOtpHint: String?
     @State private var matchedUsername: String?
 
     @State private var newPassword: String = ""
@@ -162,27 +161,6 @@ struct ForgotPasswordView: View {
             LabeledContent("Email", value: email.trimmingCharacters(in: .whitespacesAndNewlines))
                 .font(.subheadline)
 
-            if let serverIssuedOtpHint, !serverIssuedOtpHint.isEmpty {
-                HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Mã xác thực hệ thống cấp (5 phút)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Text(serverIssuedOtpHint)
-                            .font(.title3.weight(.bold).monospacedDigit())
-                            .foregroundStyle(.primary)
-                    }
-                    Spacer()
-                    Button("Điền mã") {
-                        otpCode = serverIssuedOtpHint
-                    }
-                    .font(.footnote.weight(.semibold))
-                    .buttonStyle(.bordered)
-                    .frame(minHeight: 44)
-                }
-                .padding(.vertical, 2)
-            }
-
             TextField("Nhập mã OTP 6 chữ số", text: $otpCode)
                 .keyboardType(.numberPad)
                 .textContentType(.oneTimeCode)
@@ -230,7 +208,7 @@ struct ForgotPasswordView: View {
 
         Section {
             Button {
-                Task { await submitEmailRequest(isResend: true) }
+                Task { await submitEmailRequest() }
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "arrow.clockwise")
@@ -343,7 +321,7 @@ struct ForgotPasswordView: View {
         }
     }
 
-    private func submitEmailRequest(isResend: Bool = false) async {
+    private func submitEmailRequest() async {
         focusedField = nil
         errorMessage = nil
         infoMessage = nil
@@ -360,13 +338,10 @@ struct ForgotPasswordView: View {
 
         do {
             let response = try await apiClient.requestPasswordResetOtp(email: cleanEmail)
-            email = response.email ?? cleanEmail
-            matchedUsername = response.username
-            serverIssuedOtpHint = response.otp
+            email = cleanEmail
+            matchedUsername = cleanEmail
             otpCode = ""
-            infoMessage = isResend
-                ? "Đã cấp lại mã OTP 6 chữ số mới cho \(email)."
-                : "Đã tạo mã xác thực OTP cho tài khoản \(response.username ?? email)."
+            infoMessage = response.message ?? "Kiểm tra email để nhận mã xác thực."
             transition(to: .verifyOtp)
             focusedField = .otp
         } catch {

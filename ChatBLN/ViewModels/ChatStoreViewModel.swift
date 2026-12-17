@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import CryptoKit
 
 enum MainAppTab: Hashable, Sendable {
     case conversations
@@ -32,6 +33,11 @@ final class ChatStoreViewModel {
     var hasMoreByConversation: [Int64: Bool] = [:]
     var oldestMessageIdByConversation: [Int64: Int64] = [:]
     var unreadCountByConversation: [Int64: Int] = [:]
+    var seenThrough: [Int64: Int64] = [:]
+    private(set) var drafts: [Int64: ChatDraft] = [:]
+    private(set) var pending: [PendingMessage] = []
+    @ObservationIgnored private var composerFile: URL?
+    @ObservationIgnored private var draftSave: Task<Void, Never>?
 
     var friends: [FriendResponse] = []
     var receivedRequests: [FriendshipResponse] = []
@@ -42,7 +48,7 @@ final class ChatStoreViewModel {
     var isLoadingFriends: Bool = false
     var isLoadingRequests: Bool = false
     var loadingMessagesConversationIds: Set<Int64> = []
-    var uploadingConversationIds: Set<Int64> = []
+    private(set) var uploads: [Int64: (id: UUID, draft: ChatDraft)] = [:]
     var errorBanner: String?
 
     private(set) var currentUsername: String = ""
@@ -59,12 +65,71 @@ final class ChatStoreViewModel {
         unreadCountByConversation.values.reduce(0, +)
     }
 
+    private func restoreComposers() {
+        guard let user = settings.cachedUser else { return }
+        let scope = "\(settings.normalizedBaseURL)|\(user.id)|\(user.username)"
+        let name = SHA256.hash(data: Data(scope.utf8)).map { String(format: "%02x", $0) }.joined()
+        let folder = URL.applicationSupportDirectory.appending(path: "Composers", directoryHint: .isDirectory)
+        let file = folder.appending(path: name)
+        guard file != composerFile else { return }
+        flushComposers()
+        drafts = [:]
+        pending = []
+        composerFile = nil
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            var directory = folder
+            var flags = URLResourceValues()
+            flags.isExcludedFromBackup = true
+            try directory.setResourceValues(flags)
+            if FileManager.default.fileExists(atPath: file.path) {
+                let cache = try JSONDecoder().decode(ComposerCache.self, from: Data(contentsOf: file)).restored()
+                drafts = cache.drafts
+                pending = cache.pending
+            }
+            composerFile = file
+        } catch { errorBanner = "Không thể khôi phục tin chưa gửi trên thiết bị." }
+    }
+
+    func flushComposers() {
+        draftSave?.cancel()
+        draftSave = nil
+        guard let file = composerFile else { return }
+        do {
+            var saved = drafts
+            for (room, upload) in uploads where saved[room] == nil && upload.draft != ChatDraft() {
+                saved[room] = upload.draft
+            }
+            if saved.isEmpty && pending.isEmpty {
+                if FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
+            } else {
+                let data = try JSONEncoder().encode(ComposerCache(drafts: saved, pending: pending))
+                try data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            }
+        } catch { errorBanner = "Không thể lưu tin chưa gửi trên thiết bị." }
+    }
+
+    func setDraft(_ room: Int64, _ draft: ChatDraft) {
+        if draft == ChatDraft() { drafts.removeValue(forKey: room) }
+        else { drafts[room] = draft }
+        draftSave?.cancel()
+        draftSave = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
+            self?.flushComposers()
+        }
+    }
+
+    func dismissPending(_ item: PendingMessage) {
+        pending.removeAll { $0.id == item.id }
+        flushComposers()
+    }
+
     func bootstrapSession(token: String, currentUsername: String) async {
+        restoreComposers()
         self.currentUsername = currentUsername
-        stompClient.subscribe(topic: "/topic/presence")
-        stompClient.subscribe(topic: "/topic/users/\(currentUsername)")
-        stompClient.subscribe(topic: "/topic/users/\(currentUsername)/deletions")
-        stompClient.subscribe(topic: "/topic/friendships/\(currentUsername)")
+        for topic in StompFrame.topics(for: currentUsername) {
+            stompClient.subscribe(topic: topic)
+        }
         stompClient.connect(token: token)
 
         async let conversationsLoad: Void = loadConversations()
@@ -86,17 +151,22 @@ final class ChatStoreViewModel {
             return
         }
         stompClient.disconnect()
-        stompClient.subscribe(topic: "/topic/presence")
-        stompClient.subscribe(topic: "/topic/users/\(currentUsername)")
-        stompClient.subscribe(topic: "/topic/users/\(currentUsername)/deletions")
-        stompClient.subscribe(topic: "/topic/friendships/\(currentUsername)")
-        if let activeId = activeConversationId {
-            stompClient.subscribe(topic: "/topic/conversations/\(activeId)")
+        for topic in StompFrame.topics(for: currentUsername) {
+            stompClient.subscribe(topic: topic)
         }
         stompClient.connect(token: token)
     }
 
-    func resetSession() {
+    func resetSession(discardLocal: Bool = false) {
+        if discardLocal {
+            uploads = [:]
+            drafts = [:]
+            pending = []
+        }
+        flushComposers()
+        composerFile = nil
+        drafts = [:]
+        uploads = [:]
         stompClient.disconnect()
         conversations = []
         messagesByConversation = [:]
@@ -105,6 +175,8 @@ final class ChatStoreViewModel {
         hasMoreByConversation = [:]
         oldestMessageIdByConversation = [:]
         unreadCountByConversation = [:]
+        seenThrough = [:]
+        pending = []
         friends = []
         receivedRequests = []
         sentRequests = []
@@ -125,6 +197,7 @@ final class ChatStoreViewModel {
         do {
             let fetched = try await apiClient.getConversations()
             conversations = fetched
+            unreadCountByConversation = Dictionary(uniqueKeysWithValues: fetched.map { ($0.id, $0.unreadCount ?? 0) })
             for item in fetched where item.isGroup {
                 if let embedded = item.members, !embedded.isEmpty {
                     groupMembersByConversation[item.id] = embedded
@@ -139,7 +212,6 @@ final class ChatStoreViewModel {
     }
 
     func openConversation(_ conversation: ConversationItemResponse) {
-        unreadCountByConversation[conversation.id] = 0
         selectedTab = .conversations
         navigationPath = [conversation]
     }
@@ -246,7 +318,10 @@ final class ChatStoreViewModel {
 
     func deleteConversation(conversationId: Int64) async throws {
         _ = try await apiClient.deleteConversation(conversationId: conversationId)
-        stompClient.unsubscribe(topic: "/topic/conversations/\(conversationId)")
+        removeConversation(conversationId)
+    }
+
+    private func removeConversation(_ conversationId: Int64) {
         conversations.removeAll { $0.id == conversationId }
         messagesByConversation.removeValue(forKey: conversationId)
         groupMembersByConversation.removeValue(forKey: conversationId)
@@ -254,6 +329,11 @@ final class ChatStoreViewModel {
         hasMoreByConversation.removeValue(forKey: conversationId)
         oldestMessageIdByConversation.removeValue(forKey: conversationId)
         unreadCountByConversation.removeValue(forKey: conversationId)
+        seenThrough.removeValue(forKey: conversationId)
+        drafts.removeValue(forKey: conversationId)
+        uploads.removeValue(forKey: conversationId)
+        pending.removeAll { $0.room == conversationId }
+        flushComposers()
         if activeConversationId == conversationId {
             activeConversationId = nil
         }
@@ -413,8 +493,6 @@ final class ChatStoreViewModel {
 
     func enterChatRoom(conversationId: Int64) async {
         activeConversationId = conversationId
-        unreadCountByConversation[conversationId] = 0
-        stompClient.subscribe(topic: "/topic/conversations/\(conversationId)")
         if let conv = conversation(for: conversationId), conv.isGroup {
             Task {
                 await loadConversationMembers(conversationId: conversationId)
@@ -439,7 +517,6 @@ final class ChatStoreViewModel {
         if activeConversationId == conversationId {
             activeConversationId = nil
         }
-        stompClient.unsubscribe(topic: "/topic/conversations/\(conversationId)")
     }
 
     func loadInitialMessages(conversationId: Int64) async {
@@ -447,8 +524,13 @@ final class ChatStoreViewModel {
         defer { loadingMessagesConversationIds.remove(conversationId) }
 
         do {
+            let initialIDs = Set((messagesByConversation[conversationId] ?? []).map(\.id))
             let history = try await apiClient.getMessages(conversationId: conversationId, limit: 30)
-            messagesByConversation[conversationId] = history.messages
+            guard activeConversationId == conversationId else { return }
+            let merged = history.withRealtime(messagesByConversation[conversationId] ?? [], initialIDs: initialIDs)
+            messagesByConversation[conversationId] = merged
+            seenThrough[conversationId] = max(seenThrough[conversationId] ?? 0, history.seenThroughId ?? 0)
+            for message in merged where message.clientMessageId != nil { acknowledge(message) }
             hasMoreByConversation[conversationId] = history.hasMore
             if let oldest = history.oldestMessageId {
                 oldestMessageIdByConversation[conversationId] = oldest
@@ -492,7 +574,48 @@ final class ChatStoreViewModel {
         }
     }
 
-    func sendTextMessage(conversationId: Int64, text: String) async throws {
+    private func updateReactions(_ room: Int64, _ id: Int64, _ values: [String: String]) {
+        guard let index = messagesByConversation[room]?.firstIndex(where: { $0.id == id }) else { return }
+        messagesByConversation[room]?[index].reactions = values
+    }
+
+    func react(_ message: MessageDto, emoji: String) async {
+        guard let user = settings.cachedUser else { return }
+        do {
+            let value = message.reactions?[String(user.id)] == emoji ? "" : emoji
+            let values = try await apiClient.react(message.conversationId, messageId: message.id, emoji: value)
+            updateReactions(message.conversationId, message.id, values)
+        } catch { errorBanner = error.localizedDescription }
+    }
+
+    private func acknowledge(_ message: MessageDto) {
+        guard let key = message.clientMessageId, message.sender.id == settings.cachedUser?.id else { return }
+        if let item = pending.first(where: { $0.id == key && $0.room == message.conversationId }) {
+            dismissPending(item)
+        }
+    }
+
+    func sendPending(_ item: PendingMessage) async {
+        if let index = pending.firstIndex(where: { $0.id == item.id }) {
+            guard pending[index].error != nil else { return }
+            pending[index].error = nil
+        } else {
+            pending.append(item)
+        }
+        flushComposers()
+        do {
+            let sent = try await apiClient.sendMessage(conversationId: item.room, payload: item.request)
+            guard pending.contains(where: { $0.id == item.id }) else { return }
+            dismissPending(item)
+            appendMessageAndPromoteConversation(sent)
+        } catch {
+            if let index = pending.firstIndex(where: { $0.id == item.id }) {
+                pending[index].error = error.localizedDescription
+            }
+        }
+    }
+
+    func sendTextMessage(conversationId: Int64, text: String, replyToId: Int64?) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
@@ -502,24 +625,37 @@ final class ChatStoreViewModel {
             attachmentUrl: extractedLink?.url.absoluteString,
             attachmentType: extractedLink != nil ? "LINK" : nil,
             attachmentName: extractedLink?.label,
-            attachmentSize: nil
+            attachmentSize: nil,
+            replyToId: replyToId
         )
+        await sendPending(PendingMessage(room: conversationId, request: payload))
+    }
 
-        let sent = try await apiClient.sendMessage(conversationId: conversationId, payload: payload)
-        appendMessageAndPromoteConversation(sent)
+    func beginUpload(_ room: Int64) -> UUID? {
+        guard uploads[room] == nil, conversation(for: room)?.isUnfriendedPrivate == false else { return nil }
+        let id = UUID()
+        uploads[room] = (id, drafts.removeValue(forKey: room) ?? ChatDraft())
+        flushComposers()
+        return id
+    }
+
+    func cancelUpload(_ room: Int64, id: UUID) {
+        guard let upload = uploads[room], upload.id == id else { return }
+        uploads.removeValue(forKey: room)
+        if drafts[room] == nil && upload.draft != ChatDraft() { drafts[room] = upload.draft }
+        flushComposers()
     }
 
     func uploadAndSendAttachment(
-        conversationId: Int64,
-        data: Data,
-        fileName: String,
-        mimeType: String,
-        caption: String
+        conversationId: Int64, uploadID: UUID, data: Data, fileName: String, mimeType: String
     ) async throws {
-        uploadingConversationIds.insert(conversationId)
-        defer { uploadingConversationIds.remove(conversationId) }
-
+        guard let upload = uploads[conversationId], upload.id == uploadID else { return }
         let uploaded = try await apiClient.uploadFile(data: data, fileName: fileName, mimeType: mimeType)
+        guard uploads[conversationId]?.id == uploadID,
+              conversation(for: conversationId)?.isUnfriendedPrivate == false else { return }
+        uploads.removeValue(forKey: conversationId)
+        let caption = upload.draft.text
+        let replyToId = upload.draft.replyToId
         let prefix: String
         switch uploaded.kind.uppercased() {
         case "IMAGE":
@@ -538,11 +674,10 @@ final class ChatStoreViewModel {
             attachmentUrl: uploaded.url,
             attachmentType: uploaded.kind,
             attachmentName: uploaded.fileName,
-            attachmentSize: uploaded.fileSize
+            attachmentSize: uploaded.fileSize,
+            replyToId: replyToId
         )
-
-        let sent = try await apiClient.sendMessage(conversationId: conversationId, payload: payload)
-        appendMessageAndPromoteConversation(sent)
+        await sendPending(PendingMessage(room: conversationId, request: payload))
     }
 
     // MARK: - Friends & Requests
@@ -562,10 +697,12 @@ final class ChatStoreViewModel {
         async let receivedTask = apiClient.getReceivedFriendRequests()
         async let sentTask = apiClient.getSentFriendRequests()
 
-        if let received = try? await receivedTask {
+        let received = try? await receivedTask
+        let sent = try? await sentTask
+        if let received {
             receivedRequests = received.filter { $0.status.uppercased() == "PENDING" }
         }
-        if let sent = try? await sentTask {
+        if let sent {
             sentRequests = sent.filter { $0.status.uppercased() == "PENDING" }
         }
     }
@@ -661,6 +798,15 @@ final class ChatStoreViewModel {
     private func wireRealtimeCallbacks() {
         stompClient.onConnectionStateChanged = { [weak self] connected in
             self?.isRealtimeConnected = connected
+            if connected {
+                Task {
+                    guard let self else { return }
+                    await self.loadConversations()
+                    if let id = self.activeConversationId, !self.loadingMessagesConversationIds.contains(id) {
+                        await self.loadInitialMessages(conversationId: id)
+                    }
+                }
+            }
         }
 
         stompClient.onMessageReceived = { [weak self] dto in
@@ -685,6 +831,27 @@ final class ChatStoreViewModel {
 
     private func handleFriendshipOrGroupRealtimeEvent(_ event: FriendshipEventDto) async {
         let eventType = (event.type ?? "").uppercased()
+        if eventType == "CONVERSATION_DELETED", let id = event.targetUserId {
+            removeConversation(id)
+            return
+        }
+        if eventType == "PEER_READ", let id = event.conversationId, let through = event.messageId {
+            seenThrough[id] = max(seenThrough[id] ?? 0, through)
+            return
+        }
+        if eventType == "MESSAGE_REACTIONS", let room = event.conversationId, let id = event.messageId {
+            updateReactions(room, id, event.reactions ?? [:])
+            return
+        }
+        if eventType == "CONVERSATION_READ" {
+            if let id = event.targetUserId, let through = event.messageId,
+               messagesByConversation[id]?.last?.id == through {
+                unreadCountByConversation[id] = 0
+            } else {
+                await loadConversations()
+            }
+            return
+        }
         let isGroupEvent = eventType.hasPrefix("GROUP_")
 
         if isGroupEvent {
@@ -717,12 +884,28 @@ final class ChatStoreViewModel {
         }
     }
 
+    func markRead(_ message: MessageDto) {
+        let id = message.conversationId
+        guard activeConversationId == id, messagesByConversation[id]?.last?.id == message.id,
+              (unreadCountByConversation[id] ?? 0) > 0 else { return }
+        Task {
+            do {
+                try await apiClient.markRead(id, through: message.id)
+                if messagesByConversation[id]?.last?.id == message.id { unreadCountByConversation[id] = 0 }
+            } catch {
+                errorBanner = error.localizedDescription
+            }
+        }
+    }
+
     private func handleIncomingRealtimeMessage(_ dto: MessageDto) {
+        acknowledge(dto)
+        guard messagesByConversation[dto.conversationId]?.contains(where: { $0.id == dto.id }) != true else { return }
         let existedConversation = conversations.contains(where: { $0.id == dto.conversationId })
         appendMessageAndPromoteConversation(dto)
 
         let isFromMe = dto.sender.username.lowercased() == currentUsername.lowercased()
-        if !isFromMe, activeConversationId != dto.conversationId {
+        if !isFromMe {
             unreadCountByConversation[dto.conversationId, default: 0] += 1
         }
 
@@ -737,7 +920,7 @@ final class ChatStoreViewModel {
         var messages = messagesByConversation[dto.conversationId] ?? []
         if !messages.contains(where: { $0.id == dto.id }) {
             messages.append(dto)
-            messagesByConversation[dto.conversationId] = messages
+            messagesByConversation[dto.conversationId] = messages.sorted { $0.id < $1.id }
         }
 
         if let index = conversations.firstIndex(where: { $0.id == dto.conversationId }) {
@@ -751,7 +934,12 @@ final class ChatStoreViewModel {
     }
 
     private func handleIncomingMessageDeletion(_ ev: DeleteMessagesResponse) {
+        Task { await loadConversations() }
         let idSet = Set(ev.deletedIds)
+        if var draft = drafts[ev.conversationId], let parent = draft.replyToId, idSet.contains(parent) {
+            draft.replyToId = nil
+            setDraft(ev.conversationId, draft)
+        }
         if var list = messagesByConversation[ev.conversationId] {
             list.removeAll { idSet.contains($0.id) }
             messagesByConversation[ev.conversationId] = list

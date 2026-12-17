@@ -8,17 +8,25 @@
 
 ## CI/CD Tự động Build File IPA iOS 18+ (GitHub Actions macOS)
 
-Workflow `.github/workflows/build-ipa.yml` chạy trên máy ảo `macos-15` (Xcode 16+) mỗi khi `push` / `pull_request` lên `main`, và tự động tạo **GitHub Release** khi đẩy tag `v*` (ví dụ `git tag v1.0.0 && git push origin v1.0.0`) hoặc bật `create_release` trong **Actions -> Run workflow**:
+[Workflow iOS](.github/workflows/build-ipa.yml) chạy test và build trên macOS. Pull request và lần chạy tay mặc định tạo IPA chưa ký để kiểm tra. Push vào `main` tự phát hành bản ký Apple. Để phát hành thủ công, chọn `main` và bật `publish`. Chỉ bật thêm `allow_unsigned_publish` khi chủ ý phát hành IPA chưa ký cho AltStore, SideStore hoặc Sideloadly.
+
+Kiểm tra quy tắc phiên bản bằng `python3 .github/scripts/test_compute_release.py`. Để kiểm tra trạng thái chat và khung STOMP trên macOS, chạy
+
+```bash
+xcrun swiftc -swift-version 6 ChatBLN/Core/Models/APIModels.swift Tests/ChatStateTests.swift -o "$TMPDIR/chat-tests"
+"$TMPDIR/chat-tests"
+```
 
 - Xuất 1 gói cài đặt duy nhất: **`ChatBLN-iOS18.ipa`** (`IPHONEOS_DEPLOYMENT_TARGET = 18.0`, kiến trúc `arm64`).
-- Mặc định đóng gói `.ipa` không cần chứng chỉ trả phí (hỗ trợ cài qua AltStore / SideStore / Sideloadly); nếu cấu hình thêm GitHub Secrets (`IOS_CERT_BASE64`, `IOS_CERT_PASSWORD`, `IOS_PROVISION_BASE64`, `EXPORT_OPTIONS_PLIST_BASE64`) thì tự động ký Apple Developer chính thức.
+- Bản ký Apple cần chứng chỉ P12, mật khẩu, provisioning profile và ExportOptions tương thích trong `IOS_CERT_BASE64`, `IOS_CERT_PASSWORD`, `IOS_PROVISION_BASE64` và `EXPORT_OPTIONS_PLIST_BASE64`. Thiếu cấu hình sẽ dừng phát hành. Workflow xác minh Team ID, chữ ký, phiên bản và số build sau khi xuất IPA.
+- `explicit_version` phải cao hơn tag mới nhất và ít nhất bằng `VERSION`. Kiểm tra bằng `shasum -a 256 -c SHA256SUMS.txt`. Nếu tạo Release thất bại sau khi push tag, dùng đúng artifact cùng lần chạy và tag hiện có để hoàn tất.
 
 ---
 
 ## 1. Yêu cầu hệ thống
 
 - **macOS** chạy **Xcode 16.0+** (hỗ trợ Swift 6 & iOS 18 SDK).
-- **Backend Chat BLN** đang chạy ở cổng `8088` (`./mvnw spring-boot:run` trong thư mục `backend/`) cùng cơ sở dữ liệu MySQL.
+- **Backend Chat BLN** đang chạy ở cổng `8088` (`sh mvnw spring-boot:run` trong thư mục `backend/`) cùng cơ sở dữ liệu MySQL.
 - *(Tuỳ chọn)* **XcodeGen** (`brew install xcodegen`) nếu muốn tái tạo lại `ChatBLN.xcodeproj` từ `project.yml`. Dự án đã đính kèm sẵn `ChatBLN.xcodeproj` chuẩn Xcode 16 nên có thể mở trực tiếp ngay mà không cần cài thêm công cụ.
 
 ---
@@ -27,7 +35,7 @@ Workflow `.github/workflows/build-ipa.yml` chạy trên máy ảo `macos-15` (Xc
 
 1. Mở trực tiếp tệp dự án trong Xcode:
    ```bash
-   open ios-app/ChatBLN.xcodeproj
+   open ChatBLN.xcodeproj
    ```
 2. Trên thanh điều hướng trái của Xcode, bấm vào biểu tượng dự án **ChatBLN** -> chọn Target **ChatBLN** -> mở tab **Signing & Capabilities**.
 3. Đánh dấu **Automatically manage signing**:
@@ -41,8 +49,10 @@ Workflow `.github/workflows/build-ipa.yml` chạy trên máy ảo `macos-15` (Xc
 
 Ứng dụng tích hợp sẵn màn hình **Cấu hình Máy chủ** ngay tại màn hình **Đăng nhập** (biểu tượng bánh răng / máy chủ ở góc phải trên) và trong tab **Hồ sơ -> Máy chủ Backend**:
 
+**Kiểm tra kết nối** chỉ gọi vào địa chỉ đang nhập. Khi bấm **Lưu** với địa chỉ khác, bạn cần đăng nhập lại. Bản nháp vẫn thuộc về tài khoản và máy chủ ban đầu. Chọn **Đăng xuất** sẽ xóa nháp của tài khoản đang dùng trên thiết bị.
+
 ### Trường hợp A: Chạy trên iOS Simulator (cùng máy Mac với Backend)
-- Giữ nguyên địa chỉ mặc định:
+- Chọn máy chủ local trong phần cài đặt. Dùng HTTPS cho tên miền triển khai. ATS chỉ cho phép ngoại lệ mạng cục bộ.
   ```text
   http://127.0.0.1:8088
   ```

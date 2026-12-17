@@ -7,6 +7,8 @@ xcuserdata/
 DerivedData/
 build/
 *.ipa
+*.p12
+*.mobileprovision
 *.dSYM.zip
 *.dSYM
 *.moved-aside

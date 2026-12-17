@@ -93,6 +93,7 @@ final class AuthViewModel {
             if let profile = try? await apiClient.getMyProfile() {
                 applyProfile(profile)
             }
+            guard KeychainService.readToken() == auth.token else { throw APIClientError.unauthorized }
             sessionToken = auth.token
             return true
         } catch {
@@ -127,6 +128,7 @@ final class AuthViewModel {
             if let profile = try? await apiClient.getMyProfile() {
                 applyProfile(profile)
             }
+            guard KeychainService.readToken() == auth.token else { throw APIClientError.unauthorized }
             sessionToken = auth.token
             return true
         } catch {
@@ -164,8 +166,9 @@ final class AuthViewModel {
     }
 
     func signOut(chatStore: ChatStoreViewModel) async {
+        // A 401 from logout also resets the session and removes the local file reference.
+        chatStore.resetSession(discardLocal: true)
         _ = try? await apiClient.logout()
-        chatStore.resetSession()
         KeychainService.deleteToken()
         settings.cachedUser = nil
         currentProfile = nil

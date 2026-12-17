@@ -179,7 +179,7 @@ struct ProfileView: View {
 
                 Section("Ứng dụng & Cập nhật") {
                     LabeledContent("Phiên bản hiện tại") {
-                        Text("v\(updateChecker.currentAppVersion)")
+                        Text(updateChecker.currentAppVersion.map { "v\($0)" } ?? "—")
                             .font(.subheadline.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
@@ -272,14 +272,9 @@ struct ProfileView: View {
                 ServerConfigSheet(
                     settings: settings,
                     apiClient: authViewModel.apiClient,
-                    onSaved: {
-                        chatStore.reconnectRealtimeIfAuthenticated()
-                        Task {
-                            await authViewModel.refreshProfile()
-                            await chatStore.loadConversations()
-                            await chatStore.loadFriends()
-                            await chatStore.loadFriendRequests()
-                        }
+                    onServerChange: {
+                        chatStore.resetSession()
+                        authViewModel.handleUnauthorizedSession()
                     }
                 )
             }
@@ -294,7 +289,11 @@ struct ProfileView: View {
                     }
                 }
             } message: {
-                Text("Bạn sẽ cần đăng nhập lại để tiếp tục nhận tin nhắn thời gian thực.")
+                if !chatStore.drafts.isEmpty || !chatStore.pending.isEmpty || !chatStore.uploads.isEmpty {
+                    Text("Đăng xuất sẽ xóa bản nháp và tin chưa gửi của tài khoản này trên thiết bị.")
+                } else {
+                    Text("Bạn sẽ cần đăng nhập lại để tiếp tục nhận tin nhắn thời gian thực.")
+                }
             }
         }
     }

@@ -5,6 +5,7 @@ struct ConversationsListView: View {
     @Bindable var authViewModel: AuthViewModel
     @Bindable var chatStore: ChatStoreViewModel
 
+    @State private var pendingDeletion: ConversationItemResponse?
     @State private var searchText: String = ""
     @State private var showNewConversationSheet: Bool = false
     @State private var showJoinGroupSheet: Bool = false
@@ -65,15 +66,15 @@ struct ConversationsListView: View {
                                 ConversationRowView(
                                     item: item,
                                     currentUsername: chatStore.currentUsername,
+                                    draft: chatStore.drafts[item.id]?.text,
+                                    unsent: chatStore.pending.filter { $0.room == item.id }.count,
                                     unreadCount: chatStore.unreadCountByConversation[item.id, default: 0],
                                     avatarURL: settings.resolveAssetURL(item.avatarUrl)
                                 )
                             }
                             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                                 Button(role: .destructive) {
-                                    Task {
-                                        try? await chatStore.deleteConversation(conversationId: item.id)
-                                    }
+                                    pendingDeletion = item
                                 } label: {
                                     Label(
                                         item.isGroup
@@ -89,6 +90,21 @@ struct ConversationsListView: View {
                         .listStyle(.plain)
                     }
                 }
+            }
+            .confirmationDialog(
+                pendingDeletion?.isGroup == true
+                    ? (pendingDeletion?.isCurrentUserGroupAdmin == true ? "Giải tán nhóm và xóa lịch sử của tất cả thành viên?" : "Rời khỏi nhóm?")
+                    : "Xóa lịch sử ở phía bạn? Người kia vẫn giữ lịch sử.",
+                isPresented: Binding(get: { pendingDeletion != nil }, set: { if !$0 { pendingDeletion = nil } }),
+                titleVisibility: .visible, presenting: pendingDeletion
+            ) { room in
+                Button(room.isGroup ? (room.isCurrentUserGroupAdmin ? "Giải tán" : "Rời nhóm") : "Xóa ở phía tôi", role: .destructive) {
+                    Task {
+                        do { try await chatStore.deleteConversation(conversationId: room.id) }
+                        catch { chatStore.errorBanner = error.localizedDescription }
+                    }
+                }
+                Button("Hủy", role: .cancel) {}
             }
             .navigationTitle("Đoạn chat")
             .searchable(
@@ -271,6 +287,8 @@ struct ConversationsListView: View {
 private struct ConversationRowView: View {
     let item: ConversationItemResponse
     let currentUsername: String
+    let draft: String?
+    let unsent: Int
     let unreadCount: Int
     let avatarURL: URL?
 
@@ -371,6 +389,8 @@ private struct ConversationRowView: View {
     }
 
     private var previewLine: String {
+        if unsent > 0 { return "Chưa gửi · \(unsent) tin" }
+        if let draft, !draft.isEmpty { return "Nháp · \(draft)" }
         guard let last = item.lastMessage?.trimmingCharacters(in: .whitespacesAndNewlines),
               !last.isEmpty else {
             return item.isGroup ? "Nhóm trò chuyện mới" : "Bắt đầu cuộc trò chuyện"

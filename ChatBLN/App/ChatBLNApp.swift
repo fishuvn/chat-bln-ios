@@ -29,6 +29,7 @@ struct ChatBLNApp: App {
                 authViewModel: authViewModel,
                 chatStore: chatStore
             )
+            .environment(settings)
             .preferredColorScheme(settings.appearanceMode.colorScheme)
             .tint(.chatBLNPrimary)
         }

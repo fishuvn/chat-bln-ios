@@ -241,6 +241,27 @@ final class AppSettings {
         baseURLString = Self.defaultBaseURL
     }
 
+    func assetRequest(_ url: URL) -> URLRequest {
+        var request = URLRequest(url: url)
+        if url.absoluteString.hasPrefix(normalizedBaseURL + "/uploads/"),
+           let token = KeychainService.readToken() {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        return request
+    }
+
+    func downloadAttachment(_ url: URL) async throws -> URL {
+        guard url.absoluteString.hasPrefix(normalizedBaseURL + "/uploads/") else { throw URLError(.badURL) }
+        let (file, response) = try await URLSession.shared.download(for: assetRequest(url))
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            throw URLError(.cannotOpenFile)
+        }
+        let copy = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let local = url.pathExtension.isEmpty ? copy : copy.appendingPathExtension(url.pathExtension)
+        try FileManager.default.moveItem(at: file, to: local)
+        return local
+    }
+
     func resolveAssetURL(_ pathOrURL: String?) -> URL? {
         guard let raw = pathOrURL?.trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty else {
@@ -427,14 +448,9 @@ final class AppUpdateChecker {
     var bannerDismissed: Bool = false
     var showUpdateSheet: Bool = false
 
-    var currentAppVersion: String {
-        if let raw = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                return trimmed
-            }
-        }
-        return "4.0.0"
+    var currentAppVersion: String? {
+        let raw = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
+        return raw?.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     var shouldShowBanner: Bool {
@@ -444,10 +460,13 @@ final class AppUpdateChecker {
 
     func checkForUpdates(openSheetIfDone: Bool = false) async {
         guard !isChecking else { return }
+        guard let currentVer = currentAppVersion, !currentVer.isEmpty else {
+            errorMessage = "Không xác định được phiên bản ứng dụng."
+            return
+        }
         isChecking = true
         errorMessage = nil
 
-        let currentVer = currentAppVersion
         guard let url = URL(string: "https://api.github.com/repos/\(Self.githubRepo)/releases/latest") else {
             errorMessage = "URL kiểm tra cập nhật không hợp lệ."
             isChecking = false

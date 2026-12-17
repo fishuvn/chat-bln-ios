@@ -47,8 +47,11 @@ final class APIClient {
 
     // MARK: - Health & Auth
 
-    func checkHealth() async throws -> HealthResponse {
-        try await request(path: "/api/health", method: "GET", requiresAuth: false)
+    func checkHealth(at baseURL: String) async throws -> HealthResponse {
+        guard let url = URL(string: baseURL + "/api/health"), url.host != nil else {
+            throw APIClientError.invalidURL(baseURL)
+        }
+        return try await perform(URLRequest(url: url), notifyUnauthorized: false)
     }
 
     func login(username: String, password: String) async throws -> AuthResponse {
@@ -282,6 +285,18 @@ final class APIClient {
         )
     }
 
+    func react(_ conversationId: Int64, messageId: Int64, emoji: String) async throws -> [String: String] {
+        try await request(
+            path: "/api/conversations/\(conversationId)/messages/\(messageId)/reaction",
+            method: "PUT",
+            body: ["emoji": emoji]
+        )
+    }
+
+    func markRead(_ conversationId: Int64, through messageId: Int64) async throws {
+        let _: Bool = try await request(path: "/api/conversations/\(conversationId)/read/\(messageId)", method: "PUT")
+    }
+
     func getMessages(
         conversationId: Int64,
         before: Int64? = nil,
@@ -446,6 +461,7 @@ final class APIClient {
     ) async throws -> Response {
         let data: Data
         let response: URLResponse
+        let server = settings.normalizedBaseURL
         do {
             (data, response) = try await session.data(for: urlRequest)
         } catch let urlError as URLError {
@@ -454,6 +470,11 @@ final class APIClient {
             throw APIClientError.networkError(error.localizedDescription)
         }
 
+        guard server == settings.normalizedBaseURL else { throw CancellationError() }
+        if notifyUnauthorized {
+            let bearer = KeychainService.readToken().map { "Bearer \($0)" }
+            guard urlRequest.value(forHTTPHeaderField: "Authorization") == bearer else { throw CancellationError() }
+        }
         guard let http = response as? HTTPURLResponse else {
             throw APIClientError.networkError("Phản hồi HTTP không hợp lệ.")
         }

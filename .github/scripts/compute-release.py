@@ -27,11 +27,11 @@ from typing import List, Optional, Tuple
 
 MAX_SUB_VERSION = 10
 VN_TZ = timezone(timedelta(hours=7))
-SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
+SEMVER_RE = re.compile(r"^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 
 
 def run_git(args: List[str]) -> str:
-    res = subprocess.run(["git", *args], capture_output=True, text=True, check=False)
+    res = subprocess.run(["git", *args], capture_output=True, encoding="utf-8", check=True)
     return res.stdout.strip()
 
 
@@ -49,6 +49,14 @@ def format_version(v: Tuple[int, int, int]) -> str:
 def compute_build_number(v: Tuple[int, int, int]) -> int:
     # Strictly monotonic integer: e.g. 1.0.1 -> 10001, 1.0.10 -> 10010, 1.1.0 -> 10100, 2.0.0 -> 20000
     return v[0] * 10000 + v[1] * 100 + v[2]
+
+
+def validate_version(v: Tuple[int, int, int], label: str = "version") -> None:
+    major, minor, patch = v
+    if major < 1 or minor > MAX_SUB_VERSION or patch > MAX_SUB_VERSION:
+        raise ValueError(f"{label} must use MAJOR >= 1 and MINOR/PATCH <= {MAX_SUB_VERSION}")
+    if major > 9999:
+        raise ValueError(f"{label} exceeds the iOS major version limit")
 
 
 def bump_version(current: Tuple[int, int, int], bump_kind: str) -> Tuple[int, int, int]:
@@ -250,58 +258,15 @@ def build_changelog_section(
     return "\n".join(lines).rstrip() + "\n"
 
 
-def update_project_version_files(version_str: str, build_number: int) -> List[str]:
-    touched: List[str] = []
-
-    # 1. Root VERSION file
+def update_project_version_files(version_str: str, build_number: int) -> None:
     Path("VERSION").write_text(f"{version_str}\n", encoding="utf-8")
-    touched.append("VERSION")
-
-    # 2. Android app/build.gradle.kts
-    gradle_file = Path("app/build.gradle.kts")
-    if gradle_file.exists():
-        txt = gradle_file.read_text(encoding="utf-8")
-        txt_new = re.sub(r'versionCode\s*=\s*\d+', f"versionCode = {build_number}", txt)
-        txt_new = re.sub(r'versionName\s*=\s*"[^"]+"', f'versionName = "{version_str}"', txt_new)
-        gradle_file.write_text(txt_new, encoding="utf-8")
-        touched.append(str(gradle_file))
-
-    # 3. iOS ChatBLN.xcodeproj/project.pbxproj
-    pbxproj = Path("ChatBLN.xcodeproj/project.pbxproj")
-    if pbxproj.exists():
-        txt = pbxproj.read_text(encoding="utf-8")
-        txt_new = re.sub(r"MARKETING_VERSION\s*=\s*[^;]+;", f"MARKETING_VERSION = {version_str};", txt)
-        txt_new = re.sub(r"CURRENT_PROJECT_VERSION\s*=\s*[^;]+;", f"CURRENT_PROJECT_VERSION = {build_number};", txt_new)
-        pbxproj.write_text(txt_new, encoding="utf-8")
-        touched.append(str(pbxproj))
-
-    # 4. Web frontend/package.json
-    pkg_json = Path("frontend/package.json")
-    if pkg_json.exists():
-        txt = pkg_json.read_text(encoding="utf-8")
-        txt_new = re.sub(
-            r'("version"\s*:\s*")[^"]+(")',
-            rf"\g<1>{version_str}\g<2>",
-            txt,
-            count=1,
-        )
-        pkg_json.write_text(txt_new, encoding="utf-8")
-        touched.append(str(pkg_json))
-
-    # 5. Backend backend/pom.xml (project version right after <artifactId>chat-bln</artifactId>)
-    pom_xml = Path("backend/pom.xml")
-    if pom_xml.exists():
-        txt = pom_xml.read_text(encoding="utf-8")
-        txt_new = re.sub(
-            r"(<artifactId>chat-bln</artifactId>\s*<version>)[^<]+(</version>)",
-            rf"\g<1>{version_str}\g<2>",
-            txt,
-            count=1,
-        )
-        pom_xml.write_text(txt_new, encoding="utf-8")
-        touched.append(str(pom_xml))
-
-    return touched
+    for path in (Path("ChatBLN.xcodeproj/project.pbxproj"), Path("project.yml")):
+        text = path.read_text(encoding="utf-8")
+        for key, value in (("MARKETING_VERSION", version_str), ("CURRENT_PROJECT_VERSION", build_number)):
+            text, count = re.subn(rf'({key}\s*[:=]\s*"?)[0-9.]+', rf"\g<1>{value}", text)
+            if not count:
+                raise ValueError(f"Missing {key} in {path}")
+        path.write_text(text, encoding="utf-8")
 
 
 def prepend_changelog(section_md: str, platform_label: str) -> None:
@@ -329,33 +294,38 @@ def prepend_changelog(section_md: str, platform_label: str) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--platform", required=True, help="Display label, e.g. 'Chat BLN Android'")
-    parser.add_argument("--bump", default="auto", help="auto | patch | minor | major")
+    parser.add_argument("--bump", default="auto", choices=("auto", "patch", "minor", "major"))
     parser.add_argument("--explicit-version", default="", help="Optional explicit X.Y.Z override")
     parser.add_argument("--release-notes-out", default="RELEASE_NOTES.md")
     parser.add_argument("--apply-files", action="store_true", help="Write VERSION, CHANGELOG.md, and project files")
     args = parser.parse_args()
 
     prev_tag, tag_ver = get_latest_git_tag()
-    file_ver = parse_version(Path("VERSION").read_text(encoding="utf-8")) if Path("VERSION").exists() else None
+    raw_version = Path("VERSION").read_text(encoding="utf-8").strip()
+    file_ver = parse_version(raw_version)
+    if not file_ver or format_version(file_ver) != raw_version:
+        parser.error("VERSION must contain MAJOR.MINOR.PATCH")
+    validate_version(file_ver, "VERSION")
 
     os_upgrade_reason = detect_os_or_runtime_upgrade(prev_tag)
     commits = collect_commits(prev_tag)
     bump_kind = determine_bump_kind(commits, args.bump, os_upgrade_reason)
 
-    explicit = parse_version(args.explicit_version) if args.explicit_version.strip() else None
+    explicit = parse_version(args.explicit_version)
+    if args.explicit_version and not explicit:
+        parser.error("--explicit-version must be MAJOR.MINOR.PATCH")
     if explicit is not None:
         next_ver = explicit
-    elif file_ver is not None and (tag_ver is None or file_ver > tag_ver):
-        # Developer explicitly raised VERSION higher than latest tag in their commit
-        if prev_tag is None and file_ver == (1, 0, 0):
-            # Initial baseline 1.0.0 -> bump to 1.0.1 (or 2.0.0 if major) on first automated release
-            next_ver = bump_version(file_ver, bump_kind)
-        else:
-            next_ver = file_ver
+    elif (tag_ver and file_ver > tag_ver) or (not tag_ver and file_ver != (1, 0, 0)):
+        next_ver = file_ver
     else:
-        base_ver = tag_ver or file_ver or (1, 0, 0)
-        next_ver = bump_version(base_ver, bump_kind)
+        next_ver = bump_version(tag_ver or file_ver, bump_kind)
 
+    validate_version(next_ver, "computed version")
+    if (tag_ver and next_ver <= tag_ver) or next_ver < file_ver:
+        parser.error("Version must be newer than the latest tag and at least VERSION")
+    base = tag_ver or file_ver
+    bump_kind = "major" if next_ver[0] != base[0] else "minor" if next_ver[1] != base[1] else "patch"
     version_str = format_version(next_ver)
     build_number = compute_build_number(next_ver)
     section_md = build_changelog_section(
