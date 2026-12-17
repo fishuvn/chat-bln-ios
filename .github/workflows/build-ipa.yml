@@ -38,7 +38,9 @@ concurrency:
 
 env:
   RELEASE_ENABLED: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish)) }}
-  SIGN_IPA: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish)) && !(github.event_name == 'workflow_dispatch' && inputs.allow_unsigned_publish) }}
+  # Push releases stay installable for sideload until Apple signing secrets exist.
+  # Manual publish can opt into signing by leaving allow_unsigned_publish false.
+  SIGN_IPA: ${{ github.event_name == 'workflow_dispatch' && inputs.publish && !inputs.allow_unsigned_publish }}
 
 jobs:
   build:
