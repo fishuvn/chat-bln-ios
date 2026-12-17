@@ -8,7 +8,7 @@
 
 ## CI/CD Tự động Build File IPA iOS 18+ (GitHub Actions macOS)
 
-[Workflow iOS](.github/workflows/build-ipa.yml) chạy test và build trên macOS. Pull request và lần chạy tay mặc định tạo IPA chưa ký để kiểm tra. Push vào `main` tự phát hành bản ký Apple. Để phát hành thủ công, chọn `main` và bật `publish`. Chỉ bật thêm `allow_unsigned_publish` khi chủ ý phát hành IPA chưa ký cho AltStore, SideStore hoặc Sideloadly.
+[Workflow iOS](.github/workflows/build-ipa.yml) chạy test và build trên macOS. Pull request và lần chạy tay mặc định tạo IPA chưa ký để kiểm tra. Push vào `main` tự phát hành IPA chưa ký cho sideload khi chưa có chứng chỉ Apple. Để phát hành bản ký thủ công, chọn `main`, bật `publish` và để `allow_unsigned_publish` tắt. Chỉ bật `allow_unsigned_publish` khi chủ ý phát hành IPA chưa ký cho AltStore, SideStore hoặc Sideloadly.
 
 Kiểm tra quy tắc phiên bản bằng `python3 .github/scripts/test_compute_release.py`. Để kiểm tra trạng thái chat và khung STOMP trên macOS, chạy
 
