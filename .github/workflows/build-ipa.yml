@@ -1,4 +1,4 @@
-name: Build iOS 18+ IPA & Auto-Release
+name: Build iOS 18+ IPA & Manual Release
 
 on:
   push:
@@ -33,14 +33,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'push' || inputs.publish }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.publish || false }}
   cancel-in-progress: false
 
 env:
-  RELEASE_ENABLED: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish)) }}
-  # Push releases stay installable for sideload until Apple signing secrets exist.
-  # Manual publish can opt into signing by leaving allow_unsigned_publish false.
-  SIGN_IPA: ${{ github.event_name == 'workflow_dispatch' && inputs.publish && !inputs.allow_unsigned_publish }}
+  SIGN_IPA: ${{ github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.publish && !inputs.allow_unsigned_publish }}
 
 jobs:
   build:
@@ -229,7 +226,7 @@ jobs:
           cat dist-ipa/FULL_RELEASE_BODY.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Save version changes
-        if: env.RELEASE_ENABLED == 'true'
+        if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.publish
         run: git diff --binary -- VERSION CHANGELOG.md project.yml ChatBLN.xcodeproj/project.pbxproj > dist-ipa/version.patch
 
       - name: Upload verified build
@@ -241,7 +238,7 @@ jobs:
 
   publish:
     needs: build
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish))
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.publish
     runs-on: ubuntu-latest
     permissions:
       contents: write
